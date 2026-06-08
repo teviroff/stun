@@ -5,3 +5,4 @@ vpn.sh
 
 daemon/src/bpf.rs
 daemon/src/bpf/vmlinux.h
+daemon/src/main.rs
