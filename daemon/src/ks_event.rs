@@ -1,4 +1,4 @@
-use crate::Pid;
+use crate::{Pid, raw};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// TODO: write docs
@@ -16,15 +16,7 @@ impl KillswitchReporter for StubKillswitchReporter {
     fn report_ks6(&mut self, pid: Pid, addr: Ipv6Addr, port: u16) {}
 }
 
-#[repr(C)]
-#[derive(Debug)]
-pub(crate) struct Ks4Event {
-    pid: Pid,
-    addr: u32,
-    port: u32,
-}
-
-impl Ks4Event {
+impl raw::Ks4Event {
     pub(crate) fn into_parts(&self) -> (Pid, Ipv4Addr, u16) {
         let addr_bytes_be = &raw const self.addr as *const [u8; 4];
         let port_bytes_be = &raw const self.port as *const [u8; 2];
@@ -34,15 +26,7 @@ impl Ks4Event {
     }
 }
 
-#[repr(C)]
-#[derive(Debug)]
-pub(crate) struct Ks6Event {
-    pid: Pid,
-    addr: [u32; 4],
-    port: u32,
-}
-
-impl Ks6Event {
+impl raw::Ks6Event {
     pub(crate) fn into_parts(&self) -> (Pid, Ipv6Addr, u16) {
         let addr_bytes_be = &raw const self.addr as *const [u8; 16];
         let port_bytes_be = &raw const self.port as *const [u8; 2];

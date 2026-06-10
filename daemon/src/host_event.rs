@@ -1,19 +1,15 @@
-use crate::bpf;
-use libbpf_rs::MapFlags;
-use rmp_serde::Deserializer;
-use serde::Deserialize;
+use crate::{IpRule, IpRuleMap, Maps, SetMarkRule, raw};
 use std::{
-    fs::File,
-    io::{Read as _, Write as _},
+    io::{Read, Write},
     net::IpAddr,
 };
-use tracing::{error, trace_span};
+use tracing::{error, info_span};
 
 /// TODO: write docs
 pub enum AddrVerdict {
     DoNothing,
     ResetMark,
-    SetMark { mark: u32, priority: u32 },
+    SetMark(SetMarkRule),
 }
 
 /// TODO: write docs
@@ -31,22 +27,22 @@ impl HostResolutionHandler for StubHostResolutionHandler {
     }
 }
 
-#[derive(Debug, Deserialize)]
-pub(crate) struct HostEvent {
-    pub index: u32,
-    hosts: Vec<(String, IpAddr)>,
-}
+impl raw::HostEvent {
+    pub(crate) fn read<S: Read + ?Sized>(source: &mut S) -> Option<Self> {
+        use rmp_serde::Deserializer;
+        use serde::Deserialize;
+        use tracing::error;
 
-impl HostEvent {
-    pub(crate) fn read(rx: &mut File) -> Option<Self> {
         let mut msg_len = [0u8; 4];
-        rx.read_exact(&mut msg_len)
+        source
+            .read_exact(&mut msg_len)
             .inspect_err(|error| error!(?error, "Failed to read DNS message length"))
             .ok()?;
         let msg_len = u32::from_ne_bytes(msg_len);
         // Safe because we allocate zeroed slice
         let mut buf = unsafe { Box::new_zeroed_slice(msg_len as usize).assume_init() };
-        rx.read_exact(&mut buf)
+        source
+            .read_exact(&mut buf)
             .inspect_err(|error| error!(?error, "Failed to read DNS message"))
             .ok()?;
         let mut deserializer = Deserializer::from_read_ref(&buf);
@@ -60,70 +56,60 @@ impl HostEvent {
     }
 }
 
-pub(crate) struct HostEventHandler<'a, H: ?Sized> {
-    pub maps: &'a bpf::KernelMaps<'a>,
-    pub handler: &'a mut H,
-    pub tx: File,
+pub(crate) struct HostEventHandler<'a, H: ?Sized, S> {
+    rule_map: IpRuleMap<'a>,
+    handler: &'a mut H,
+    sink: S,
 }
 
-impl<'a, H> HostEventHandler<'a, H>
+impl<'a, H, S> HostEventHandler<'a, H, S>
+where
+    H: HostResolutionHandler + ?Sized,
+    S: Write,
+{
+    pub(crate) fn new(maps: &'a Maps<'a>, handler: &'a mut H, sink: S) -> Self {
+        Self {
+            rule_map: maps.ip_rule_map(),
+            handler,
+            sink,
+        }
+    }
+
+    pub(crate) fn handle(&mut self, event: raw::HostEvent) -> Option<()> {
+        for (host, addr) in event.hosts {
+            let _span = info_span!("host_resolved_event", ?host, ?addr).entered();
+            self.handle_item(host, addr)?;
+        }
+        self.sink
+            .write_all(&event.index.to_ne_bytes())
+            .inspect_err(|error| error!(?error, "Failed to send response for `HostEvent`"))
+            .ok()
+    }
+}
+
+impl<'a, H, S> HostEventHandler<'a, H, S>
 where
     H: HostResolutionHandler + ?Sized,
 {
-    pub(crate) fn handle(&mut self, event: HostEvent) -> Option<()> {
-        for (host, addr) in event.hosts {
-            #[allow(unused_variables, reason = "`span` is RAII guard")]
-            let span = trace_span!("host_resolved_event", ?host, ?addr).entered();
-            self.handle_item(host, addr)?;
-        }
-        self.tx
-            .write_all(&event.index.to_ne_bytes())
-            .inspect_err(|error| error!(?error, "Failed to send response for host event"))
-            .ok()
-    }
-
     fn handle_item(&mut self, host: String, addr: IpAddr) -> Option<()> {
         match self.handler.handle_resolved(&host, &addr) {
             AddrVerdict::DoNothing => Some(()),
             AddrVerdict::ResetMark => self.clear_map_entry(addr),
-            AddrVerdict::SetMark { mark, priority } => self.update_map_entry(addr, mark, priority),
+            AddrVerdict::SetMark(rule) => self.update_map_entry(addr, rule),
         }
     }
 
     fn clear_map_entry(&mut self, addr: IpAddr) -> Option<()> {
-        match addr {
-            IpAddr::V4(addr) => self
-                .maps
-                .ipv4_mark_map()
-                .delete(&addr.to_bits().to_be_bytes())
-                .inspect_err(|error| error!(?error, "Failed to delete `ipv4_mark_map` entry"))
-                .ok(),
-            IpAddr::V6(addr) => self
-                .maps
-                .ipv6_mark_map()
-                .delete(&addr.to_bits().to_be_bytes())
-                .inspect_err(|error| error!(?error, "Failed to delete `ipv6_mark_map` entry"))
-                .ok(),
-        }
+        self.rule_map
+            .delete_entry(addr)
+            .inspect_err(|error| error!(?error, "Failed to delete `IpRuleMap` entry"))
+            .ok()
     }
 
-    fn update_map_entry(&mut self, addr: IpAddr, mark: u32, priority: u32) -> Option<()> {
-        let mut value = [0u8; 8];
-        value[..4].copy_from_slice(&mark.to_ne_bytes());
-        value[4..].copy_from_slice(&priority.to_ne_bytes());
-        match addr {
-            IpAddr::V4(addr) => self
-                .maps
-                .ipv4_mark_map()
-                .update(&addr.to_bits().to_be_bytes(), &value, MapFlags::ANY)
-                .inspect_err(|error| error!(?error, "Failed to update `ipv4_mark_map` entry"))
-                .ok(),
-            IpAddr::V6(addr) => self
-                .maps
-                .ipv6_mark_map()
-                .update(&addr.to_bits().to_be_bytes(), &value, MapFlags::ANY)
-                .inspect_err(|error| error!(?error, "Failed to update `ipv6_mark_map` entry"))
-                .ok(),
-        }
+    fn update_map_entry(&mut self, addr: IpAddr, rule: SetMarkRule) -> Option<()> {
+        self.rule_map
+            .update_entry(addr, IpRule::SetMark(rule))
+            .inspect_err(|error| error!(?error, "Failed to update `IpRuleMap` entry"))
+            .ok()
     }
 }

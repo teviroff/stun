@@ -1,27 +1,28 @@
-use crate::bpf;
-use libbpf_rs::MapFlags;
+use crate::{Maps, Pid, ProcRuleMap, SetMarkRule, maps::ProcRule, raw};
+use libbpf_rs::Map;
 use tracing::{error, warn};
-
-/// TODO: write docs
-pub type Pid = u32;
 
 /// TODO: write docs
 pub enum HandleSpawnVerdict {
     DoNothing,
-    SetMark { mark: u32, priority: u32 },
+    SetMark(SetMarkRule),
+    #[cfg(feature = "proc_rule_delayed")]
+    WaitForConnect,
 }
 
 /// TODO: write docs
 pub enum HandleExecVerdict {
     DoNothing,
     RemoveMark,
-    SetMark { mark: u32, priority: u32 },
+    SetMark(SetMarkRule),
+    #[cfg(feature = "proc_rule_delayed")]
+    WaitForConnect,
 }
 
 /// TODO: write docs
 pub enum HandleExitVerdict {
     DoNothing,
-    RemoveMark,
+    ClearRule,
 }
 
 /// TODO: write docs
@@ -49,42 +50,49 @@ impl ProcessHandler for StubProcessHandler {
     }
 }
 
-#[allow(dead_code, reason = "this enum is constructed within kernel")]
-#[repr(u32)]
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum ProcEventType {
-    Spawn = 1,
-    Exec = 2,
-    Exit = 3,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ProcEvent {
-    pub r#type: ProcEventType,
-    pub pid: Pid,
-}
-
 pub(crate) struct ProcEventHandler<'a, H: ?Sized> {
-    pub maps: &'a bpf::KernelMaps<'a>,
-    pub handler: &'a mut H,
+    rule_map: ProcRuleMap<'a>,
+    handler: &'a mut H,
+    #[cfg(feature = "killswitch")]
+    fresh_proc_set: &'a Map,
 }
 
 impl<'a, H> ProcEventHandler<'a, H>
 where
     H: ProcessHandler + ?Sized,
 {
-    pub(crate) fn handle(&mut self, event: ProcEvent) -> Option<()> {
-        match event.r#type {
-            ProcEventType::Spawn => self.handle_spawn(event.pid),
-            ProcEventType::Exec => self.handle_exec(event.pid),
-            ProcEventType::Exit => self.handle_exit(event.pid),
+    pub(crate) fn new(maps: &'a Maps<'a>, handler: &'a mut H) -> Self {
+        Self {
+            rule_map: maps.proc_rule_map(),
+            handler,
+            #[cfg(feature = "killswitch")]
+            fresh_proc_set: maps.0.fresh_proc_set(),
         }
     }
 
+    pub(crate) fn handle(&mut self, event: raw::ProcEvent) -> Option<()> {
+        match event.r#type {
+            raw::ProcEventType::Spawn => self.handle_spawn(event.pid),
+            raw::ProcEventType::Exec => self.handle_exec(event.pid),
+            raw::ProcEventType::Exit => self.handle_exit(event.pid),
+        }
+    }
+}
+
+impl<'a, H> ProcEventHandler<'a, H>
+where
+    H: ProcessHandler + ?Sized,
+{
     fn handle_spawn(&mut self, pid: Pid) -> Option<()> {
-        if let HandleSpawnVerdict::SetMark { mark, priority } = self.handler.handle_spawn(pid) {
-            self.update_map_entry(pid, mark, priority)?;
+        match self.handler.handle_spawn(pid) {
+            HandleSpawnVerdict::DoNothing => (),
+            HandleSpawnVerdict::SetMark(rule) => {
+                self.update_map_entry(pid, ProcRule::SetMark(rule))?
+            }
+            #[cfg(feature = "proc_rule_delayed")]
+            HandleSpawnVerdict::WaitForConnect => {
+                self.update_map_entry(pid, ProcRule::WaitForConnect)?
+            }
         }
         #[cfg(feature = "killswitch")]
         self.clear_fresh_set_entry(pid)?;
@@ -95,8 +103,12 @@ where
         match self.handler.handle_exec(pid) {
             HandleExecVerdict::DoNothing => (),
             HandleExecVerdict::RemoveMark => self.clear_map_entry(pid)?,
-            HandleExecVerdict::SetMark { mark, priority } => {
-                self.update_map_entry(pid, mark, priority)?
+            HandleExecVerdict::SetMark(rule) => {
+                self.update_map_entry(pid, ProcRule::SetMark(rule))?
+            }
+            #[cfg(feature = "proc_rule_delayed")]
+            HandleExecVerdict::WaitForConnect => {
+                self.update_map_entry(pid, ProcRule::WaitForConnect)?
             }
         }
         #[cfg(feature = "killswitch")]
@@ -105,7 +117,7 @@ where
     }
 
     fn handle_exit(&mut self, pid: Pid) -> Option<()> {
-        if let HandleExitVerdict::RemoveMark = self.handler.handle_exit(pid) {
+        if let HandleExitVerdict::ClearRule = self.handler.handle_exit(pid) {
             self.clear_map_entry(pid)?;
         }
         Some(())
@@ -115,7 +127,7 @@ where
     fn clear_fresh_set_entry(&self, pid: Pid) -> Option<()> {
         use libbpf_rs::Error;
 
-        match self.maps.fresh_proc_set().delete(&pid.to_ne_bytes()) {
+        match self.fresh_proc_set.delete(&pid.to_ne_bytes()) {
             Ok(_) => Some(()),
             Err(Error::System(libc::ENOENT)) => {
                 warn!("Tried deleting non-existent `fresh_proc_set` entry");
@@ -129,21 +141,16 @@ where
     }
 
     fn clear_map_entry(&self, pid: Pid) -> Option<()> {
-        self.maps
-            .proc_mark_map()
-            .delete(&pid.to_ne_bytes())
-            .inspect_err(|err| error!(error = ?err, "Failed to delete `proc_mark_map` entry"))
+        self.rule_map
+            .delete_entry(pid)
+            .inspect_err(|err| error!(error = ?err, "Failed to delete `ProcRuleMap` entry"))
             .ok()
     }
 
-    fn update_map_entry(&self, pid: Pid, mark: u32, priority: u32) -> Option<()> {
-        let mut value = [0u8; 8];
-        value[..4].copy_from_slice(&mark.to_ne_bytes());
-        value[4..].copy_from_slice(&priority.to_ne_bytes());
-        self.maps
-            .proc_mark_map()
-            .update(&pid.to_ne_bytes(), &value, MapFlags::ANY)
-            .inspect_err(|err| error!(error = ?err, "Failed to update `proc_mark_map` entry"))
+    fn update_map_entry(&self, pid: Pid, rule: ProcRule) -> Option<()> {
+        self.rule_map
+            .update_entry(pid, rule)
+            .inspect_err(|err| error!(error = ?err, "Failed to update `ProcRuleMap` entry"))
             .ok()
     }
 }
