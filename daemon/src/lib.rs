@@ -1,5 +1,23 @@
+//! Library for interaction with `stun` kernel daemon and DNS resolver
+//!
+//! # Usage
+//!
+//! All `stun` daemons follow the pattern of providing customization points to runtime through
+//! `Endpoints` struct and running either `run` or `run_with_maps_setup` freestanding functions with
+//! optional clean-up afterwards (executed on daemon shutdown).
+//!
+//! # Crate features
+//!
+//! `stun` crate comes with several features to minimize overhead for features you don't use:
+//! * `logging` - enables logging functionality of a crate, to process logs you need to provide
+//! `ConnectReporter` (and `KillswitchReporter` if using feature `killswitch`) through `Endpoints`
+//! * `killswitch` - allows kernel to drop connections if they were not processed by daemon
+//! * `proc_rule_delayed` - adds support for applying rules to processes based on their first
+//! connections
+
 use crate::{kernel::Kernel, runtime::Runtime};
 use anyhow::{Result, anyhow};
+#[cfg(feature = "killswitch")]
 use std::cell::OnceCell;
 use tracing::{info, info_span};
 
@@ -25,7 +43,7 @@ mod host_event;
 mod ks_event;
 mod proc_event;
 
-/// TODO: write docs
+/// Encapsulates all customization points of runtime
 pub struct Endpoints<'a, P, H, C, K>
 where
     P: ?Sized,
@@ -39,7 +57,11 @@ where
     pub killswitch_reporter: &'a mut K,
 }
 
-/// TODO: write docs
+/// Initializes and executes runtime to completion
+///
+/// Returns `Ok` upon receiving `SIGINT` or `Err` if some critical error is encountered during
+/// initialization or some events couldn't be processed. This function is not re-entrable and
+/// shouldn't be called after it returned.
 pub fn run<'a, P, H, C, K>(endpoints: Endpoints<'a, P, H, C, K>) -> Result<()>
 where
     P: ProcessHandler + ?Sized,
@@ -50,7 +72,11 @@ where
     run_with_maps_setup(endpoints, |_| Ok(()))
 }
 
-/// TODO: write docs
+/// Initializes and executes runtime to completion with additional `Maps` configuration applied
+///
+/// Returns `Ok` upon receiving `SIGINT` or `Err` if some critical error is encountered during
+/// initialization, `map_setup` returned `Err` or some events couldn't be processed. This function
+/// is not re-entrable and shouldn't be called after it returned.
 pub fn run_with_maps_setup<'a, P, H, C, K, F>(
     endpoints: Endpoints<'a, P, H, C, K>,
     map_setup: F,

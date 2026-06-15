@@ -1,8 +1,11 @@
 use crate::{Maps, Pid, ProcRuleMap, SetMarkRule, maps::ProcRule, raw};
+#[cfg(feature = "killswitch")]
 use libbpf_rs::Map;
-use tracing::{error, warn};
+use tracing::error;
 
-/// TODO: write docs
+/// Represents various rules that can be applied to connections made by spawned process
+///
+/// See `ProcRule` for details on meaning of particular rules.
 pub enum HandleSpawnVerdict {
     DoNothing,
     SetMark(SetMarkRule),
@@ -10,29 +13,36 @@ pub enum HandleSpawnVerdict {
     WaitForConnect,
 }
 
-/// TODO: write docs
+/// Represents various rules that can be applied to connections made by repurposed process
+///
+/// See `ProcRule` for details on meaning of particular rules.
 pub enum HandleExecVerdict {
     DoNothing,
-    RemoveMark,
+    ClearRule,
     SetMark(SetMarkRule),
     #[cfg(feature = "proc_rule_delayed")]
     WaitForConnect,
 }
 
-/// TODO: write docs
+/// Represents actions that can be done to `ProcRuleMap` entry when related process exits
 pub enum HandleExitVerdict {
     DoNothing,
     ClearRule,
 }
 
-/// TODO: write docs
+/// Represents objects that can respond to various events related to process lifetime
 pub trait ProcessHandler {
+    /// Handles process spawn events
     fn handle_spawn(&mut self, pid: Pid) -> HandleSpawnVerdict;
+
+    /// Handles process executable change events
     fn handle_exec(&mut self, pid: Pid) -> HandleExecVerdict;
+
+    /// Handles process exit events
     fn handle_exit(&mut self, pid: Pid) -> HandleExitVerdict;
 }
 
-/// TODO: write docs
+/// No-op `ProcessHandler` provided for convenience
 pub struct StubProcessHandler;
 
 #[allow(unused_variables)]
@@ -102,7 +112,7 @@ where
     fn handle_exec(&mut self, pid: Pid) -> Option<()> {
         match self.handler.handle_exec(pid) {
             HandleExecVerdict::DoNothing => (),
-            HandleExecVerdict::RemoveMark => self.clear_map_entry(pid)?,
+            HandleExecVerdict::ClearRule => self.clear_map_entry(pid)?,
             HandleExecVerdict::SetMark(rule) => {
                 self.update_map_entry(pid, ProcRule::SetMark(rule))?
             }
@@ -125,7 +135,7 @@ where
 
     #[cfg(feature = "killswitch")]
     fn clear_fresh_set_entry(&self, pid: Pid) -> Option<()> {
-        use libbpf_rs::Error;
+        use {libbpf_rs::Error, tracing::warn};
 
         match self.fresh_proc_set.delete(&pid.to_ne_bytes()) {
             Ok(_) => Some(()),

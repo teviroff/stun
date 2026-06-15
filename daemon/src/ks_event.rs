@@ -1,13 +1,16 @@
 use crate::{Pid, raw};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-/// TODO: write docs
+/// Represents objects that can report triggers of killswitch functionality inside kernel
 pub trait KillswitchReporter {
+    /// Reports triggers of killswitch for IPv4 connections
     fn report_ks4(&mut self, pid: Pid, addr: Ipv4Addr, port: u16);
+
+    /// Reports triggers of killswitch for IPv6 connections
     fn report_ks6(&mut self, pid: Pid, addr: Ipv6Addr, port: u16);
 }
 
-/// TODO: write docs
+/// No-op `KillswitchReporter` provided for convenience
 pub struct StubKillswitchReporter;
 
 #[allow(unused_variables)]
@@ -17,6 +20,10 @@ impl KillswitchReporter for StubKillswitchReporter {
 }
 
 impl raw::Ks4Event {
+    #[cfg_attr(
+        not(all(feature = "logging", feature = "killswitch")),
+        allow(dead_code)
+    )]
     pub(crate) fn into_parts(&self) -> (Pid, Ipv4Addr, u16) {
         let addr_bytes_be = &raw const self.addr as *const [u8; 4];
         let port_bytes_be = &raw const self.port as *const [u8; 2];
@@ -27,6 +34,10 @@ impl raw::Ks4Event {
 }
 
 impl raw::Ks6Event {
+    #[cfg_attr(
+        not(all(feature = "logging", feature = "killswitch")),
+        allow(dead_code)
+    )]
     pub(crate) fn into_parts(&self) -> (Pid, Ipv6Addr, u16) {
         let addr_bytes_be = &raw const self.addr as *const [u8; 16];
         let port_bytes_be = &raw const self.port as *const [u8; 2];

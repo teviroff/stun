@@ -1,12 +1,14 @@
-use crate::{Pid, SetMarkRule, bpf, raw};
+use crate::{Pid, SetMarkRule, bpf};
 use libbpf_rs::{Map, MapFlags};
-use std::{mem::MaybeUninit, net::IpAddr};
+use std::net::IpAddr;
+#[cfg(feature = "proc_rule_delayed")]
+use {crate::raw, std::mem::MaybeUninit};
 
-/// TODO: write docs
+/// Represents kernel maps used by runtime
 pub struct Maps<'a>(pub(crate) bpf::KernelMaps<'a>);
 
 impl<'a> Maps<'a> {
-    /// TODO: write docs
+    /// Returns process rule map associated with this `Maps` object
     pub fn proc_rule_map(&self) -> ProcRuleMap<'_> {
         cfg_select! {
             not(feature = "proc_rule_delayed") => ProcRuleMap(self.0.proc_mark_map()),
@@ -14,7 +16,7 @@ impl<'a> Maps<'a> {
         }
     }
 
-    /// TODO: write docs
+    /// Returns IP rule map associated with this `Maps` object
     pub fn ip_rule_map(&self) -> IpRuleMap<'_> {
         cfg_select! {
             not(feature = "proc_rule_delayed") => IpRuleMap {
@@ -29,12 +31,19 @@ impl<'a> Maps<'a> {
     }
 }
 
-/// TODO: write docs
+/// Represents kernel map used for marking processes
+///
+/// Can be used to specify some rules for known processes during runtime initialization (e.g.
+/// marking connections from local DNS resolver).
 pub struct ProcRuleMap<'a>(&'a Map);
 
-/// TODO: write docs
+/// Represents various rules that can be applied to connection based on process making it
 pub enum ProcRule {
+    /// Signals that connections from associated process must be marked with provided mark and
+    /// priority
     SetMark(SetMarkRule),
+    /// Signals that `ProcRule` for associated process must be inferred upon first connection made
+    /// by it
     #[cfg(feature = "proc_rule_delayed")]
     WaitForConnect,
 }
@@ -66,7 +75,7 @@ impl From<ProcRule> for raw::ProcRule {
 }
 
 impl<'a> ProcRuleMap<'a> {
-    /// TODO: write docs
+    /// Tries to set `ProcRule` applied to specified `pid` to provided `rule`
     pub fn update_entry(&self, pid: Pid, rule: ProcRule) -> libbpf_rs::Result<()> {
         macro_rules! do_update {
             ($pid:expr, $map:expr, $rule_ty:ty) => {{
@@ -83,22 +92,29 @@ impl<'a> ProcRuleMap<'a> {
         }
     }
 
-    /// TODO: write docs
+    /// Tries to remove `ProcRule` applied to specified `pid`
     pub fn delete_entry(&self, pid: Pid) -> libbpf_rs::Result<()> {
         self.0.delete(&pid.to_ne_bytes())
     }
 }
 
-/// TODO: write docs
+/// Represents kernel map used for marking IP connections
+///
+/// Can be used to specify some rules for fixed addresses during runtime initialization (e.g.
+/// marking connections to DNS resolver).
 pub struct IpRuleMap<'a> {
     v4: &'a Map,
     v6: &'a Map,
 }
 
-/// TODO: write docs
+/// Represents various rules that can be applied to connection based on destination IP address
 #[derive(Debug, Clone, Copy)]
 pub enum IpRule {
+    /// Signals that connections to associated IP address must be marked with provided mark and
+    /// priority
     SetMark(SetMarkRule),
+    /// Signals that connections to associated IP address should not be used for inference of
+    /// `ProcRule` for processes with `ProcRule::WaitForConnect`
     #[cfg(feature = "proc_rule_delayed")]
     Skip,
 }
@@ -144,7 +160,7 @@ impl From<IpRule> for raw::Ipv6Rule {
 }
 
 impl<'a> IpRuleMap<'a> {
-    /// TODO: write docs
+    /// Tries to set `IpRule` applied to specified `addr` to provided `rule`
     pub fn update_entry(&self, addr: IpAddr, rule: IpRule) -> libbpf_rs::Result<()> {
         macro_rules! do_update {
             ($addr:expr, $map:expr, $rule_ty:ty) => {{
@@ -167,7 +183,7 @@ impl<'a> IpRuleMap<'a> {
         }
     }
 
-    /// TODO: write docs
+    /// Tries to remove `IpRule` applied to specified `addr`
     pub fn delete_entry(&self, addr: IpAddr) -> libbpf_rs::Result<()> {
         match addr {
             IpAddr::V4(addr) => self.v4.delete(&addr.to_bits().to_be_bytes()),

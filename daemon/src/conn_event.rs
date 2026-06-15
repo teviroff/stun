@@ -1,20 +1,23 @@
 use crate::{Pid, raw};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-/// TODO: write docs
+/// Represents rule that was applied to connection
 #[derive(Debug)]
 pub enum AppliedRule {
     None,
     SetMark(u32),
 }
 
-/// TODO: write docs
+/// Represents objects that can report connections processed inside kernel
 pub trait ConnectReporter {
+    /// Reports processed IPv4 connections
     fn report_connect4(&mut self, pid: Pid, addr: Ipv4Addr, port: u16, rule: AppliedRule);
+
+    /// Reports processed IPv6 connections
     fn report_connect6(&mut self, pid: Pid, addr: Ipv6Addr, port: u16, rule: AppliedRule);
 }
 
-/// TODO: write docs
+/// No-op `ConnectReporter` provided for convenience
 pub struct StubConnectReporter;
 
 #[allow(unused_variables)]
@@ -24,6 +27,7 @@ impl ConnectReporter for StubConnectReporter {
 }
 
 impl raw::Connect4Event {
+    #[cfg_attr(not(feature = "logging"), allow(dead_code))]
     pub(crate) fn into_parts(&self) -> (Pid, Ipv4Addr, u16, AppliedRule) {
         let addr_bytes_be = &raw const self.addr as *const [u8; 4];
         let port_bytes_be = &raw const self.port as *const [u8; 2];
@@ -41,6 +45,7 @@ impl raw::Connect4Event {
 }
 
 impl raw::Connect6Event {
+    #[cfg_attr(not(feature = "logging"), allow(dead_code))]
     pub(crate) fn into_parts(&self) -> (Pid, Ipv6Addr, u16, AppliedRule) {
         let addr_bytes_be = &raw const self.addr as *const [u8; 16];
         let port_bytes_be = &raw const self.port as *const [u8; 2];

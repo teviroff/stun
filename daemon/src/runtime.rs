@@ -4,8 +4,9 @@ use crate::{
 };
 use anyhow::{Context as _, Result, anyhow};
 use libbpf_rs::RingBuffer;
+#[cfg(feature = "killswitch")]
+use std::cell::OnceCell;
 use std::{
-    cell::OnceCell,
     fs::File,
     mem::MaybeUninit,
     os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
@@ -97,9 +98,15 @@ where
         K: KillswitchReporter + ?Sized,
     {
         use crate::proc_event::ProcEventHandler;
-        use crate::raw::{Connect4Event, Connect6Event, Ks4Event, Ks6Event, ProcEvent};
+        use crate::raw::ProcEvent;
+        #[cfg(all(feature = "logging", feature = "killswitch"))]
+        use crate::raw::{Ks4Event, Ks6Event};
         use libbpf_rs::RingBufferBuilder;
-        use std::cell::UnsafeCell;
+        #[cfg(feature = "logging")]
+        use {
+            crate::raw::{Connect4Event, Connect6Event},
+            std::cell::UnsafeCell,
+        };
 
         let mut builder = RingBufferBuilder::new();
         let mut proc_handler = ProcEventHandler::new(maps, process_handler);
@@ -126,67 +133,71 @@ where
                 }
             })
             .context("Failed to register process callback")?;
-        #[cfg(feature = "logging")]
-        {
-            let connect_reporter: &UnsafeCell<C> = UnsafeCell::from_mut(connect_reporter);
-            builder
-                .add(maps.0.connect4_ring(), |data| {
-                    #[allow(unused_variables, reason = "`span` is RAII guard")]
-                    let span = info_span!("connect4_event", pid = field::Empty).entered();
-                    let event = data as *const _ as *const Connect4Event;
-                    // Safe because kernel sends only `Connect4Event`s through `connect4_ring`
-                    let (pid, addr, port, rule) = Connect4Event::into_parts(unsafe { &*event });
-                    record_all!(span, pid);
-                    // Safe because kernel event handlers are executed synchronously
-                    let reporter = unsafe { &mut *connect_reporter.get() };
-                    reporter.report_connect4(pid, addr, port, rule);
-                    0
-                })
-                .context("Failed to register IPv4 connection logging callback")?
-                .add(maps.0.connect6_ring(), |data| {
-                    #[allow(unused_variables, reason = "`span` is RAII guard")]
-                    let span = info_span!("connect6_event", pid = field::Empty).entered();
-                    let event = data as *const _ as *const Connect6Event;
-                    // Safe because kernel sends only `Connect6Event`s through `connect6_ring`
-                    let (pid, addr, port, rule) = Connect6Event::into_parts(unsafe { &*event });
-                    record_all!(span, pid);
-                    // Safe because kernel event handlers are executed synchronously
-                    let reporter = unsafe { &mut *connect_reporter.get() };
-                    reporter.report_connect6(pid, addr, port, rule);
-                    0
-                })
-                .context("Failed to register IPv6 connection logging callback")?;
+        cfg_select! {
+            feature = "logging" => {
+                let connect_reporter: &UnsafeCell<C> = UnsafeCell::from_mut(connect_reporter);
+                builder
+                    .add(maps.0.connect4_ring(), |data| {
+                        #[allow(unused_variables, reason = "`span` is RAII guard")]
+                        let span = info_span!("connect4_event", pid = field::Empty).entered();
+                        let event = data as *const _ as *const Connect4Event;
+                        // Safe because kernel sends only `Connect4Event`s through `connect4_ring`
+                        let (pid, addr, port, rule) = Connect4Event::into_parts(unsafe { &*event });
+                        record_all!(span, pid);
+                        // Safe because kernel event handlers are executed synchronously
+                        let reporter = unsafe { &mut *connect_reporter.get() };
+                        reporter.report_connect4(pid, addr, port, rule);
+                        0
+                    })
+                    .context("Failed to register IPv4 connection logging callback")?
+                    .add(maps.0.connect6_ring(), |data| {
+                        #[allow(unused_variables, reason = "`span` is RAII guard")]
+                        let span = info_span!("connect6_event", pid = field::Empty).entered();
+                        let event = data as *const _ as *const Connect6Event;
+                        // Safe because kernel sends only `Connect6Event`s through `connect6_ring`
+                        let (pid, addr, port, rule) = Connect6Event::into_parts(unsafe { &*event });
+                        record_all!(span, pid);
+                        // Safe because kernel event handlers are executed synchronously
+                        let reporter = unsafe { &mut *connect_reporter.get() };
+                        reporter.report_connect6(pid, addr, port, rule);
+                        0
+                    })
+                    .context("Failed to register IPv6 connection logging callback")?;
+            }
+            not(feature = "logging") => _ = connect_reporter,
         }
-        #[cfg(all(feature = "logging", feature = "killswitch"))]
-        {
-            let killswitch_reporter: &UnsafeCell<K> = UnsafeCell::from_mut(killswitch_reporter);
-            builder
-                .add(maps.0.ks4_ring(), |data| {
-                    #[allow(unused_variables, reason = "`span` is RAII guard")]
-                    let span = info_span!("ks4_event", pid = field::Empty).entered();
-                    let event = data as *const _ as *const Ks4Event;
-                    // Safe because kernel sends only `Ks4Event`s through `ks4_ring`
-                    let (pid, addr, port) = Ks4Event::into_parts(unsafe { &*event });
-                    record_all!(span, pid);
-                    // Safe because kernel event handlers are executed synchronously
-                    let reporter = unsafe { &mut *killswitch_reporter.get() };
-                    reporter.report_ks4(pid, addr, port);
-                    0
-                })
-                .context("Failed to register IPv4 killswitch logging callback")?
-                .add(maps.0.ks6_ring(), |data| {
-                    #[allow(unused_variables, reason = "`span` is RAII guard")]
-                    let span = info_span!("ks6_event", pid = field::Empty).entered();
-                    let event = data as *const _ as *const Ks6Event;
-                    // Safe because kernel sends only `Ks6Event`s through `ks6_ring`
-                    let (pid, addr, port) = Ks6Event::into_parts(unsafe { &*event });
-                    record_all!(span, pid);
-                    // Safe because kernel event handlers are executed synchronously
-                    let reporter = unsafe { &mut *killswitch_reporter.get() };
-                    reporter.report_ks6(pid, addr, port);
-                    0
-                })
-                .context("Failed to register IPv6 killswitch logging callback")?;
+        cfg_select! {
+            all(feature = "logging", feature = "killswitch") => {
+                let killswitch_reporter: &UnsafeCell<K> = UnsafeCell::from_mut(killswitch_reporter);
+                builder
+                    .add(maps.0.ks4_ring(), |data| {
+                        #[allow(unused_variables, reason = "`span` is RAII guard")]
+                        let span = info_span!("ks4_event", pid = field::Empty).entered();
+                        let event = data as *const _ as *const Ks4Event;
+                        // Safe because kernel sends only `Ks4Event`s through `ks4_ring`
+                        let (pid, addr, port) = Ks4Event::into_parts(unsafe { &*event });
+                        record_all!(span, pid);
+                        // Safe because kernel event handlers are executed synchronously
+                        let reporter = unsafe { &mut *killswitch_reporter.get() };
+                        reporter.report_ks4(pid, addr, port);
+                        0
+                    })
+                    .context("Failed to register IPv4 killswitch logging callback")?
+                    .add(maps.0.ks6_ring(), |data| {
+                        #[allow(unused_variables, reason = "`span` is RAII guard")]
+                        let span = info_span!("ks6_event", pid = field::Empty).entered();
+                        let event = data as *const _ as *const Ks6Event;
+                        // Safe because kernel sends only `Ks6Event`s through `ks6_ring`
+                        let (pid, addr, port) = Ks6Event::into_parts(unsafe { &*event });
+                        record_all!(span, pid);
+                        // Safe because kernel event handlers are executed synchronously
+                        let reporter = unsafe { &mut *killswitch_reporter.get() };
+                        reporter.report_ks6(pid, addr, port);
+                        0
+                    })
+                    .context("Failed to register IPv6 killswitch logging callback")?;
+            }
+            not(all(feature = "logging", feature = "killswitch")) => _ = killswitch_reporter,
         }
         builder.build().context("Failed to setup eBPF ring buffers")
     }

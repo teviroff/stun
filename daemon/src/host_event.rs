@@ -5,19 +5,21 @@ use std::{
 };
 use tracing::{error, info_span};
 
-/// TODO: write docs
+/// Represents various rules that can be applied to connections to resolved IP address
+///
+/// See `IpRule` for details on meaning of particular rules.
 pub enum AddrVerdict {
     DoNothing,
     ResetMark,
     SetMark(SetMarkRule),
 }
 
-/// TODO: write docs
+/// Represents objects that can respond to host resolution events
 pub trait HostResolutionHandler {
     fn handle_resolved(&mut self, host: &str, addr: &IpAddr) -> AddrVerdict;
 }
 
-/// TODO: write docs
+/// No-op `HostResolutionHandler` provided for convenience
 pub struct StubHostResolutionHandler;
 
 #[allow(unused_variables)]
